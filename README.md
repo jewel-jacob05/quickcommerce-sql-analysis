@@ -1,4 +1,7 @@
-# Quick-Commerce Growth and Operations Analysis (SQL)
+<h1 align="center">Quick-Commerce Growth and Operations SQL Analysis</h1>
+
+<p align="center"><img width="497" height="282" alt="quick commerce" src="https://github.com/user-attachments/assets/71db0065-4cb1-431c-893b-daaa2bd82924" />
+
 
 **Tools used:** SQL (DuckDB), Python, Jupyter Notebook
 
