@@ -248,3 +248,121 @@ ORDER BY cohort_week;
 <img width="514" height="308" alt="q8_result" src="https://github.com/user-attachments/assets/0ac04427-f672-47f7-94c1-d6a50e031253" />
 
 **Insight:** Most new customers don't come back quickly. Only about 22% order again in the week after their first order, falling to 18% by week 4 and 14% by week 8, so roughly 1 in 7 first-time customers is still ordering two months later. The biggest loss happens right after the first order. Cohorts of about 200 users vary between 18% and 28% in week 1, but that looks like random variation, not a trend. Since growth here comes from new customers (Insight from Q1), improving early repeat orders is the biggest opportunity.
+
+**9. Does a late first delivery hurt repeat purchase?**
+
+**Tables used:** `orders`
+
+```sql
+WITH ranked AS (
+  SELECT user_id, order_time, promised_minutes, actual_minutes,
+         ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY order_time) AS order_number
+  FROM orders
+  WHERE order_status = 'delivered'
+),
+first_orders AS (
+  SELECT user_id, order_time AS first_time,
+         CASE WHEN actual_minutes > promised_minutes THEN 'late' ELSE 'on_time' END AS first_order_experience
+  FROM ranked
+  WHERE order_number = 1
+    AND order_time <= (SELECT MAX(order_time) FROM orders) - INTERVAL '30 days'  -- leave 30 days of follow-up for everyone
+),
+repeat_flags AS (
+  SELECT f.user_id, f.first_order_experience,
+         MAX(CASE WHEN date_diff('day', f.first_time, r.order_time) BETWEEN 1 AND 30 THEN 1 ELSE 0 END) AS repeated_30d
+  FROM first_orders f
+  LEFT JOIN ranked r ON r.user_id = f.user_id AND r.order_number > 1
+  GROUP BY f.user_id, f.first_order_experience
+)
+SELECT first_order_experience,
+       COUNT(*) AS users,
+       SUM(repeated_30d) AS repeaters,
+       ROUND(100.0 * SUM(repeated_30d) / COUNT(*), 1) AS repeat_rate_30d_pct
+FROM repeat_flags
+GROUP BY first_order_experience
+ORDER BY first_order_experience;
+```
+> **Query note: First orders from the last 30 days of the data are excluded, because those users haven't had a full 30 days to place a second order. Including them would understate the repeat rate. The cutoff is calculated from the latest order date, not typed in, so it adjusts if the data changes.
+
+**Result:**
+
+<img width="372" height="86" alt="q9_result" src="https://github.com/user-attachments/assets/58a479e3-fffe-4239-b070-4ab7ab9b4f48" />
+
+**Insight:** A late first delivery sharply cuts repeat purchases. Only 39.7% of customers whose first order arrived late order again within 30 days, against 59.7% of those whose first order was on time, a gap of 20 points. About 1 in 6 first orders (1,149 of 7,252) arrives late, so this affects a large group of new customers. As an illustration, if late first-order customers repeated at the on-time rate, about 230 more of them would return, lifting the overall 30-day repeat rate from 56.5% to about 59.7%. Combined with Q4, where one store (Thane DS) is late on 45.5% of its orders, fixing late deliveries at that store is the clearest way to protect early repeat orders. The next step is to check whether the gap holds when comparing similar customers, for example within the same store or channel.
+
+**10. Which dark stores are later than the rest of their city, and by how much?**
+
+**Tables used:** `orders`,`dark_stores`
+
+```sql
+WITH store_stats AS (
+  SELECT s.store_name, s.city,
+         COUNT(*) AS delivered_orders,
+         100.0 * COUNT(*) FILTER (WHERE o.actual_minutes > o.promised_minutes) / COUNT(*) AS late_pct
+  FROM orders o
+  JOIN dark_stores s ON s.store_id = o.store_id
+  WHERE o.order_status = 'delivered'
+  GROUP BY s.store_name, s.city
+)
+SELECT city,
+       store_name,
+       ROUND(late_pct, 1) AS late_pct,
+       RANK() OVER (PARTITION BY city ORDER BY late_pct DESC) AS rank_in_city,
+       ROUND(AVG(late_pct) OVER (PARTITION BY city), 1) AS city_avg_late_pct,
+       ROUND(late_pct - AVG(late_pct) OVER (PARTITION BY city), 1) AS gap_vs_city_avg
+FROM store_stats
+ORDER BY city, rank_in_city;
+```
+
+**Result:**
+
+<img width="533" height="359" alt="q10_result" src="https://github.com/user-attachments/assets/0fd7f702-f110-4d21-8512-7bd4a44ba51a" />
+
+**Insight:** Late deliveries are a Thane problem, not a city problem. In Bengaluru and Delhi NCR every store is within about half a point of its city average (between -0.6 and +0.5), so there is nothing to fix there. In Mumbai, Thane DS is late on 45.5% of orders, 25.9 points above the city average of 19.7%. The other four Mumbai stores run at 12.5% to 13.8%, similar to stores elsewhere. Thane also pulls up Mumbai's average, which makes the other Mumbai stores look 6 to 7 points "better than average" when they are in fact normal. The team should treat Thane as the single store to investigate, not Mumbai as a whole.
+
+**11. Who are our best customers, and which loyal ones are slipping away?**
+
+**Tables used:** `orders`
+
+> **Terms used**
+> - RFM: a way of grouping customers by three behaviours: Recency (how recently they last ordered), Frequency (how often they order) and Monetary value (how much they spend in total). It helps a business decide which customers to reward, which to win back and which to ignore.
+> - Champions: customers who ordered recently and order often. They are the most valuable group.
+> - At risk (was loyal): customers who ordered often in the past but haven't ordered recently.
+> - New or promising: recent customers who haven't ordered many times yet.
+> - Lapsed or low value: customers who have gone quiet and never ordered much.
+```sql
+WITH customer AS (
+  SELECT user_id,
+         date_diff('day', MAX(order_time), (SELECT MAX(order_time) FROM orders)) AS days_since_last_order,
+         COUNT(*) AS orders,
+         SUM(order_total) AS spend
+  FROM orders
+  WHERE order_status = 'delivered'
+  GROUP BY user_id
+),
+scored AS (
+  SELECT user_id, days_since_last_order, orders, spend,
+         NTILE(4) OVER (ORDER BY days_since_last_order DESC) AS r_score,   -- 4 = ordered most recently
+         NTILE(4) OVER (ORDER BY orders) AS f_score,                      -- 4 = orders most often
+         NTILE(4) OVER (ORDER BY spend) AS m_score                        -- 4 = spends most
+  FROM customer
+)
+SELECT CASE WHEN r_score >= 3 AND f_score >= 3 THEN 'Champions'
+            WHEN r_score >= 3 AND f_score <= 2 THEN 'New or promising'
+            WHEN r_score <= 2 AND f_score >= 3 THEN 'At risk (was loyal)'
+            ELSE 'Lapsed or low value' END AS segment,
+       COUNT(*) AS users,
+       ROUND(AVG(orders), 1) AS avg_orders,
+       ROUND(AVG(spend), 0) AS avg_spend,
+       ROUND(100.0 * SUM(spend) / (SELECT SUM(spend) FROM customer), 1) AS pct_of_total_spend
+FROM scored
+GROUP BY 1
+ORDER BY pct_of_total_spend DESC;
+```
+> **Query note: what is NTILE(4)? NTILE(4) sorts all customers on one measure and splits them into 4 equal-sized groups (quartiles), numbered 1 to 4. For example, with 8,000 customers, each group holds about 2,000. Here it is used three times: recency (days since last order, sorted so 4 means ordered most recently), frequency (number of orders, 4 means orders most often) and monetary value (total spend, 4 means spends most). A customer scoring 4 on each is a top customer.
+
+**Result:**
+
+<img width="425" height="135" alt="q11_result" src="https://github.com/user-attachments/assets/401c79fe-0b2d-4f35-9973-e85c511eebd9" />
+
+**Insight:** A small part of the customer base drives most of the revenue. About 29% of buyers (2,343 "Champions") bring in 49.4% of all spend, and together with the "At risk" group they account for 81.1% of spend. The "At risk" group matters most: 1,747 customers (about 1 in 5 buyers) have placed 5.4 orders on average and hold 31.7% of spend, but have gone quiet. They are the best win-back target, ahead of the "Lapsed or low value" group (2,343 customers, 1.5 orders on average, only 10.5% of spend). The team should run a re-engagement campaign for "At risk" customers first, and protect Champions with good service, since losing them would hurt revenue most.
