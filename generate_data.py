@@ -255,12 +255,3 @@ for name, df in [("users", users_df), ("dark_stores", dark_stores), ("products",
                  ("support_tickets", tickets_df)]:
     df.to_csv(OUT / f"{name}.csv", index=False, date_format="%Y-%m-%d %H:%M:%S")
     print(f"{name:16s}{len(df):>9,} rows")
-
-# Planted patterns (what your analysis should discover):
-#  1. paid_social users drop off most at the payment step
-#  2. Thane DS (store 4) is late far more often than any other store
-#  3. Noida Sec 62 DS (store 9) has ~10x the DNR (delivered-but-not-received) rate
-#  4. a late FIRST order sharply lowers the chance of a second order
-#  5. a DNR ticket is the strongest churn trigger
-#  6. 7pm to 10pm orders are late more often
-#  7. WELCOME50 (first-order coupon) users retain worse
